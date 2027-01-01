@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Goal Rush</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #0b1320; font-family: system-ui, -apple-system, sans-serif;
+      touch-action: manipulation; user-select: none;
+    }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    .hud {
+      position: fixed; top: 14px; left: 16px; right: 16px;
+      display: flex; justify-content: space-between; align-items: center;
+      pointer-events: none; color: #fff; font-weight: 800; font-size: 18px;
+      text-shadow: 0 2px 8px rgba(0,0,0,0.6);
+    }
+    .pill {
+      background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(255,255,255,0.18);
+      padding: 6px 14px; border-radius: 999px;
+    }
+    .overlay {
+      position: fixed; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 14px;
+      background: rgba(2, 6, 23, 0.72); color: #fff; text-align: center; padding: 24px;
+    }
+    .overlay.hidden { display: none; }
+    .title { font-size: clamp(30px, 6vw, 48px); font-weight: 900; letter-spacing: 0.5px; }
+    .sub { color: #cbd5e1; max-width: 420px; line-height: 1.5; font-size: 15px; }
+    .btn {
+      margin-top: 6px; border: 0; border-radius: 14px; padding: 14px 28px;
+      font-size: 18px; font-weight: 800; color: #06281e; background: #22c55e;
+      box-shadow: 0 10px 24px rgba(34, 197, 94, 0.35); cursor: pointer;
+    }
+    .btn:active { transform: scale(0.97); }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <div class="pill">Score: <span id="score">0</span> / 15</div>
+    <div class="pill">Tap to Jump</div>
+  </div>
+
+  <div id="overlay" class="overlay">
+    <div id="title" class="title">Goal Rush</div>
+    <div id="sub" class="sub">Tap anywhere to jump over defenders and collect 15 golden balls to win.</div>
+    <button id="startBtn" class="btn">Play</button>
+  </div>
+
+  <canvas id="game"></canvas>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const scoreEl = document.getElementById("score");
+    const overlay = document.getElementById("overlay");
+    const titleEl = document.getElementById("title");
+    const subEl = document.getElementById("sub");
+    const startBtn = document.getElementById("startBtn");
+
+    let W = 0, H = 0, groundY = 0;
+    let state = "menu"; // menu | playing | win | lose
+    let score = 0;
+    let speed = 340;
+    let spawnTimer = 0;
+    let coinTimer = 0;
+    let lastTime = 0;
+
+    // Web Audio API simple sound effects (no external files)
+    let audioCtx = null;
+    function beep(freq, duration = 0.12, type = "sine") {
+      try {
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = type;
+        osc.frequency.value = freq;
+        gain.gain.value = 0.08;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + duration);
+      } catch (_) {}
+    }
+
+    const player = {
+      x: 110, y: 0, w: 42, h: 54,
+      vy: 0, gravity: 1950, jumpForce: -710,
+      grounded: true, runCycle: 0
+    };
+
+    let obstacles = [];
+    let coins = [];
+    let particles = [];
+
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      W = window.innerWidth;
+      H = window.innerHeight;
+      canvas.width = W * dpr;
+      canvas.height = H * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      groundY = Math.round(H * 0.78);
+      player.x = Math.max(70, Math.min(160, W * 0.16));
+      if (player.grounded) player.y = groundY - player.h;
+    }
+
+    window.addEventListener("resize", resize);
+    resize();
+
+    function resetGame() {
+      score = 0;
+      speed = Math.max(300, W * 0.36);
+      scoreEl.textContent = "0";
+      obstacles = [];
+      coins = [];
+      particles = [];
+      spawnTimer = 0.9;
+      coinTimer = 0.6;
+      player.vy = 0;
+      player.grounded = true;
+      player.y = groundY - player.h;
+      state = "playing";
+      overlay.classList.add("hidden");
+    }
+
+    function jump() {
+      if (state !== "playing") return;
+      if (player.grounded) {
+        player.vy = player.jumpForce;
+        player.grounded = false;
+        beep(520, 0.11, "triangle");
+      }
+    }
+
+    function showEnd(win) {
+      state = win ? "win" : "lose";
+      beep(win ? 780 : 180, win ? 0.28 : 0.25, win ? "triangle" : "sawtooth");
+      titleEl.textContent = win ? "YOU WIN!" : "Game Over";
+      subEl.textContent = win
+        ? "You collected 15 balls and scored Goal Rush!"
+        : `You hit a defender at ${score} points. Tap Play to try again.`;
+      startBtn.textContent = "Play Again";
+      overlay.classList.remove("hidden");
+    }
+
+    startBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      resetGame();
+    });
+
+    window.addEventListener("pointerdown", (e) => {
+      if (e.target === startBtn) return;
+      if (state === "playing") jump();
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space" || e.code === "ArrowUp") {
+        if (state === "playing") jump();
+      }
+    });
+
+    function spawnBurst(x, y, color) {
+      for (let i = 0; i < 10; i++) {
+        const angle = (Math.PI * 2 * i) / 10;
+        const spd = 80 + Math.random() * 140;
+        particles.push({
+          x, y,
+          vx: Math.cos(angle) * spd,
+          vy: Math.sin(angle) * spd,
+          life: 0.45, color
+        });
+      }
+    }
+
+    function update(dt) {
+      if (state !== "playing") return;
+
+      // Speed ramps slightly after score 7
+      const targetSpeed = (score >= 7 ? 470 : 350) + Math.min(W * 0.14, 140);
+      speed += (targetSpeed - speed) * Math.min(1, dt * 2);
+
+      // Player physics
+      player.vy += player.gravity * dt;
+      player.y += player.vy * dt;
+      if (player.y >= groundY - player.h) {
+        player.y = groundY - player.h;
+        player.vy = 0;
+        player.grounded = true;
+      }
+      if (player.grounded) player.runCycle += dt * (speed * 0.04);
+
+      // Spawn obstacles
+      spawnTimer -= dt;
+      if (spawnTimer <= 0) {
+        const tall = Math.random() > 0.55;
+        obstacles.push({
+          x: W + 40,
+          y: groundY - (tall ? 64 : 42),
+          w: tall ? 34 : 38,
+          h: tall ? 64 : 42
+        });
+        spawnTimer = 1.05 + Math.random() * 0.95;
+      }
+
+      // Spawn coins (golden footballs)
+      coinTimer -= dt;
+      if (coinTimer <= 0) {
+        const high = Math.random() > 0.5;
+        coins.push({
+          x: W + 40,
+          y: groundY - (high ? 135 : 55),
+          r: 15
+        });
+        coinTimer = 0.75 + Math.random() * 0.7;
+      }
+
+      // Move obstacles & check collisions
+      for (let i = obstacles.length - 1; i >= 0; i--) {
+        const o = obstacles[i];
+        o.x -= speed * dt;
+
+        const hit =
+          player.x + 6 < o.x + o.w &&
+          player.x + player.w - 6 > o.x &&
+          player.y + 6 < o.y + o.h &&
+          player.y + player.h - 4 > o.y;
+
+        if (hit) {
+          spawnBurst(player.x + player.w / 2, player.y + player.h / 2, "#ef4444");
+          showEnd(false);
+          return;
+        }
+        if (o.x + o.w < -60) obstacles.splice(i, 1);
+      }
+
+      // Move coins & collect
+      for (let i = coins.length - 1; i >= 0; i--) {
+        const c = coins[i];
+        c.x -= speed * dt;
+
+        const dx = (player.x + player.w / 2) - c.x;
+        const dy = (player.y + player.h / 2) - c.y;
+        if (Math.hypot(dx, dy) < c.r + 26) {
+          score += 1;
+          scoreEl.textContent = String(score);
+          spawnBurst(c.x, c.y, "#facc15");
+          beep(740, 0.09, "sine");
+          coins.splice(i, 1);
+          if (score >= 15) {
+            showEnd(true);
+            return;
+          }
+          continue;
+        }
+        if (c.x + c.r < -60) coins.splice(i, 1);
+      }
+
+      // Particles
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.life -= dt;
+        if (p.life <= 0) particles.splice(i, 1);
+      }
+    }
+
+    function draw() {
+      // Pitch sky & stadium gradient
+      const sky = ctx.createLinearGradient(0, 0, 0, groundY);
+      sky.addColorStop(0, "#0f172a");
+      sky.addColorStop(1, "#1e3a8a");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, W, groundY);
+
+      // Pitch ground
+      ctx.fillStyle = "#15803d";
+      ctx.fillRect(0, groundY, W, H - groundY);
+      ctx.fillStyle = "#22c55e";
+      ctx.fillRect(0, groundY, W, 8);
+
+      // Player (kit + legs)
+      const legSwing = player.grounded ? Math.sin(player.runCycle) * 10 : 6;
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillRect(player.x + 8, player.y + player.h - 18, 8, 18 + legSwing * 0.4);
+      ctx.fillRect(player.x + player.w - 16, player.y + player.h - 18, 8, 18 - legSwing * 0.4);
+
+      ctx.fillStyle = "#38bdf8";
+      ctx.beginPath();
+      ctx.roundRect(player.x, player.y + 14, player.w, player.h - 26, 8);
+      ctx.fill();
+
+      ctx.fillStyle = "#fde68a";
+      ctx.beginPath();
+      ctx.arc(player.x + player.w / 2, player.y + 10, 11, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Obstacles (defenders)
+      for (const o of obstacles) {
+        ctx.fillStyle = "#ef4444";
+        ctx.beginPath();
+        ctx.roundRect(o.x, o.y, o.w, o.h, 7);
+        ctx.fill();
+      }
+
+      // Coins (golden balls)
+      for (const c of coins) {
+        ctx.fillStyle = "#facc15";
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#fef08a";
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+      }
+
+      // Particles
+      for (const p of particles) {
+        ctx.globalAlpha = Math.max(0, p.life * 2.2);
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    function loop(now) {
+      const dt = Math.min(0.05, (now - (lastTime || now)) / 1000);
+      lastTime = now;
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
